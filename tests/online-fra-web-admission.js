@@ -5,7 +5,7 @@
 
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
-const { createOnlineFraWebAdmission, NONCE_STORE_MAX } = require('../src/lib/online-fra-web-admission');
+const { OnlineFraWebAdmissionError, createOnlineFraWebAdmission, NONCE_TTL_MS, NONCE_STORE_MAX } = require('../src/lib/online-fra-web-admission');
 
 let assertions = 0;
 function equal(actual, expected, message) { assertions += 1; assert.equal(actual, expected, message); }
@@ -143,6 +143,92 @@ for (const role of ['machine-a', 'machine-b']) {
   const { nonce } = admission.challenge();
   code(() => admission.admit({ lease: { ...webLease, endpointRole: 'operator' }, browserPublicKeySpki: browserWire, nonce, signature: signed(nonce) }),
     'ONLINE_FRA_WEB_ADMISSION_ROLE_INVALID');
+}
+
+// Replay after successful admission must fail-closed with zero extra relay.connect calls.
+{
+  const { admission, connects } = harness();
+  const { nonce } = admission.challenge();
+  admission.admit({ lease: webLease, browserPublicKeySpki: browserWire, nonce, signature: signed(nonce) });
+  equal(connects.length, 1);
+  equal(admission.pendingChallenges(), 0);
+  code(() => admission.admit({ lease: webLease, browserPublicKeySpki: browserWire, nonce, signature: signed(nonce) }),
+    'ONLINE_FRA_WEB_ADMISSION_NONCE_UNKNOWN');
+  equal(connects.length, 1, 'replayed nonce must not trigger extra relay.connect calls');
+}
+
+// Exact expiry boundary (NONCE_TTL_MS - 1 admits; exact NONCE_TTL_MS rejects, burns nonce, and sweeps).
+{
+  const { admission, connects, advance } = harness();
+  const almost = admission.challenge();
+  advance(NONCE_TTL_MS - 1);
+  admission.admit({ lease: webLease, browserPublicKeySpki: browserWire, nonce: almost.nonce, signature: signed(almost.nonce) });
+  equal(connects.length, 1, 'challenge valid 1ms before TTL expiry admits cleanly');
+  const exact = admission.challenge();
+  advance(NONCE_TTL_MS);
+  code(() => admission.admit({ lease: webLease, browserPublicKeySpki: browserWire, nonce: exact.nonce, signature: signed(exact.nonce) }),
+    'ONLINE_FRA_WEB_ADMISSION_NONCE_EXPIRED');
+  equal(admission.pendingChallenges(), 0, 'expired challenge is removed on failed admit');
+  code(() => admission.admit({ lease: webLease, browserPublicKeySpki: browserWire, nonce: exact.nonce, signature: signed(exact.nonce) }),
+    'ONLINE_FRA_WEB_ADMISSION_NONCE_UNKNOWN');
+  const stale = admission.challenge();
+  advance(NONCE_TTL_MS + 1);
+  const fresh = admission.challenge();
+  equal(admission.pendingChallenges(), 1, 'sweep removes expired challenge when issuing fresh challenge');
+  ok(fresh.nonce !== stale.nonce);
+  code(() => admission.admit({ lease: webLease, browserPublicKeySpki: browserWire, nonce: stale.nonce, signature: signed(stale.nonce) }),
+    'ONLINE_FRA_WEB_ADMISSION_NONCE_UNKNOWN');
+  equal(connects.length, 1, 'expired, replayed, and swept challenges must not call relay.connect');
+}
+
+// Mismatched fingerprints, non-Ed25519 keys, and non-canonical SPKI fail-closed and burn the nonce.
+{
+  const { admission, connects } = harness();
+  const flipped = (fingerprint[0] === '0' ? '1' : '0') + fingerprint.slice(1);
+  const c1 = admission.challenge();
+  code(() => admission.admit({ lease: { ...webLease, mtlsFingerprint: flipped }, browserPublicKeySpki: browserWire, nonce: c1.nonce, signature: signed(c1.nonce) }),
+    'ONLINE_FRA_WEB_ADMISSION_KEY_MISMATCH');
+  code(() => admission.admit({ lease: webLease, browserPublicKeySpki: browserWire, nonce: c1.nonce, signature: signed(c1.nonce) }),
+    'ONLINE_FRA_WEB_ADMISSION_NONCE_UNKNOWN');
+  const ecWire = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' }).publicKey.export({ type: 'spki', format: 'der' }).toString('base64url');
+  for (const badSpki of [ecWire, `${browserWire}=`, 'not-a-valid-spki']) {
+    const c = admission.challenge();
+    try {
+      admission.admit({ lease: webLease, browserPublicKeySpki: badSpki, nonce: c.nonce, signature: signed(c.nonce) });
+      assert.fail('expected ONLINE_FRA_WEB_ADMISSION_KEY_INVALID');
+    } catch (error) {
+      ok(error instanceof OnlineFraWebAdmissionError);
+      equal(error.code, 'ONLINE_FRA_WEB_ADMISSION_KEY_INVALID');
+    }
+  }
+  equal(connects.length, 0, 'mismatched fingerprint or invalid SPKI must never call relay.connect');
+}
+
+// Renewal challenges are connection-bound, single-use, cancellable, and never cross-accepted by admit().
+{
+  const connects = [];
+  const renews = [];
+  const nowMs = 1_800_000_000_000;
+  const admission = createOnlineFraWebAdmission({
+    relay: {
+      connect: req => { connects.push(req); return { connectionId: 'conn_1' }; },
+      renew: req => { renews.push(req); return { renewed: true, connectionId: req.connectionId }; }
+    },
+    clock: () => nowMs
+  });
+  const bound = admission.challenge({ connectionId: 'conn_r1' });
+  code(() => admission.admit({ lease: webLease, browserPublicKeySpki: browserWire, nonce: bound.nonce, signature: signed(bound.nonce) }),
+    'ONLINE_FRA_WEB_ADMISSION_CONNECTION_MISMATCH');
+  const r2 = admission.challenge({ connectionId: 'conn_r1' });
+  equal(admission.renew({ connectionId: 'conn_r1', lease: webLease, browserPublicKeySpki: browserWire, nonce: r2.nonce, signature: signed(r2.nonce) }).renewed, true);
+  code(() => admission.renew({ connectionId: 'conn_r1', lease: webLease, browserPublicKeySpki: browserWire, nonce: r2.nonce, signature: signed(r2.nonce) }),
+    'ONLINE_FRA_WEB_ADMISSION_NONCE_UNKNOWN');
+  const cancelled = admission.challenge();
+  equal(admission.cancelChallenge(cancelled.nonce), true);
+  code(() => admission.admit({ lease: webLease, browserPublicKeySpki: browserWire, nonce: cancelled.nonce, signature: signed(cancelled.nonce) }),
+    'ONLINE_FRA_WEB_ADMISSION_NONCE_UNKNOWN');
+  equal(connects.length, 0);
+  equal(renews.length, 1);
 }
 
 console.log(`online-fra-web-admission: ${assertions} assertions passed`);
