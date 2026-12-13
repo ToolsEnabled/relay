@@ -54,7 +54,7 @@ function valid(overrides = {}) {
   ok(!first.includes('ssl_verify_client optional'));
   equal(typeof fra.render, 'function', 'renderer is pure and exports no deployment operation');
 
-  for (const relayHostname of ['*.example.net', '192.168.1.2', 'FRA.example.net', 'fra;evil.example.net']) {
+  for (const relayHostname of ['*.example.net', '198.51.100.2', 'FRA.example.net', 'fra;evil.example.net']) {
     throws(() => fra.render(valid({ relayHostname })), error => error && error.code === 'FRA_NGINX_HOSTNAME_INVALID');
   }
   // The forbidden set is the caller's inventory, not a list baked into the
@@ -101,6 +101,54 @@ function valid(overrides = {}) {
   throws(() => fra.render(valid({ existingServerNames: ['bad;server'] })), error => error && error.code === 'FRA_NGINX_INVENTORY_INVALID');
   throws(() => fra.render(valid({ unexpected: 'directive injection' })), error => error && error.code === 'FRA_NGINX_INPUT_INVALID');
   throws(() => fra.render({}), error => error && error.code === 'FRA_NGINX_INPUT_INVALID');
+
+  const isConfigError = code => error => error instanceof fra.OnlineFraNginxConfigError && error.code === code;
+
+  // Negative checks: relayHostname collisions with existingServerNames (exact & wildcard).
+  throws(() => fra.render(valid({ existingServerNames: ['*.example.net'] })),
+    isConfigError('FRA_NGINX_HOSTNAME_COLLISION'));
+  throws(() => fra.render(valid({ existingServerNames: ['alpha.example.com', '*.devices.example.net', 'beta.example.com'] })),
+    isConfigError('FRA_NGINX_HOSTNAME_COLLISION'));
+  throws(() => fra.render(valid({ existingServerNames: ['alpha.example.com', 'fra-relay.devices.example.net'] })),
+    isConfigError('FRA_NGINX_HOSTNAME_COLLISION'));
+  ok(fra.render(valid({
+    relayHostname: 'other-devices.example.net',
+    existingServerNames: ['*.devices.example.net']
+  })).includes('server_name other-devices.example.net;'),
+  'a sibling hostname outside a wildcard inventory entry remains renderable');
+
+  // Negative checks: unverified, non-array, oversized, or malformed vhost inventories.
+  for (const existingVhostInventoryVerified of ['true', 1, null]) {
+    throws(() => fra.render(valid({ existingVhostInventoryVerified })),
+      isConfigError('FRA_NGINX_INVENTORY_INVALID'));
+  }
+  throws(() => fra.render(valid({ existingVhostInventoryVerified: undefined })),
+    isConfigError('FRA_NGINX_INPUT_INVALID'));
+  for (const existingServerNames of ['example.com', {}, Array.from({ length: 257 }, (_, i) => `h${i}.example.com`), ['*.EXAMPLE.com'], ['*'], ['sub.*.example.com']]) {
+    throws(() => fra.render(valid({ existingServerNames })),
+      isConfigError('FRA_NGINX_INVENTORY_INVALID'));
+  }
+
+  // Negative checks: malformed or missing certificate and CA paths.
+  for (const field of ['deviceCaPath', 'certificatePath', 'certificateKeyPath']) {
+    throws(() => fra.render(valid({ [field]: undefined })), isConfigError('FRA_NGINX_INPUT_INVALID'));
+    for (const badPath of [
+      'etc/nginx/fra/cert.pem', './cert.crt', '/etc/nginx//fra/cert.pem', '/',
+      '/etc/nginx/fra/cert\0.pem', '/etc/nginx/fra/my cert.crt', '/etc/nginx/fra/"cert".key',
+      '/etc/nginx/fra/`id`.pem', `/${'a'.repeat(512)}`, null, 123
+    ]) {
+      throws(() => fra.render(valid({ [field]: badPath })), isConfigError('FRA_NGINX_PATH_INVALID'));
+    }
+  }
+
+  // Determinism and immutability across repeated calls with distinct input objects.
+  const opts = { maxBodyBytes: 4096, proxySendTimeoutSeconds: 20, proxyReadTimeoutSeconds: 60 };
+  const renderedRuns = [0, 1, 2].map(() => fra.render(valid(opts)));
+  equal(renderedRuns[0], renderedRuns[1], 'repeated render calls with custom options are deterministic');
+  equal(renderedRuns[1], renderedRuns[2], 'third render call matches prior output byte-for-byte');
+  const validated = fra.validate(valid(opts));
+  ok(Object.isFrozen(validated), 'validated configuration object is frozen');
+  ok(Object.isFrozen(validated.existingServerNames), 'validated existingServerNames list is frozen');
 
   console.log(`Online FRA nginx config tests passed (${assertions} assertions).`);
 })();
